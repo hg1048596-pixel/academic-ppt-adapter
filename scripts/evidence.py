@@ -41,9 +41,14 @@ def _pdf(path, warnings):
     for tool in ('fitz','pypdf','pdfplumber'):
         try:
             if tool == 'fitz':
-                import fitz
+                try:
+                    import pymupdf as fitz
+                except ImportError:
+                    import fitz
                 with fitz.open(str(path)) as doc:
-                    pages = [p.get_text('text', sort=True) for p in doc]
+                    # Coordinate-based word reconstruction can drop ligature characters.
+                    # Keep source order for exact matching. Inspect multi-column reading visually.
+                    pages = [p.get_text('text') for p in doc]
             elif tool == 'pypdf':
                 from pypdf import PdfReader
                 pages = [p.extract_text() or '' for p in PdfReader(str(path)).pages]
@@ -494,7 +499,10 @@ def crop(file, page, left, top, right, bottom, dest, dpi=180):
                 shutil.copyfile(png,dest)
                 engine = 'pdftoppm'
     else:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         with fitz.open(str(src)) as doc:
             pg = doc[page-1]
             width,height = pg.rect.width,pg.rect.height
