@@ -1,5 +1,6 @@
 """Page and line evidence for academic slides. All locator numbers start at 1."""
 import argparse
+import facts
 from decimal import Decimal
 import hashlib
 import json
@@ -311,33 +312,6 @@ def _anchor(text, quote):
     return found
 
 
-def _chart_rows(data, quotes, warnings):
-    """Flag row swaps when a category occurs in exactly one simple cited data row."""
-    labels = data.get('categories') or []
-    units = _compact(data.get('unit',''))
-    suffix = '%' if '%' in units else '‰' if '‰' in units else ''
-    rows = [r.strip() for r in re.split('[;；\n]',quotes) if r.strip()]
-    points = []
-    for series in data.get('series',[]):
-        if len(series.get('values',[])) != len(labels):
-            warnings.append('Chart categories and series differ in length.')
-        for key, value in zip(labels,series.get('values') or []):
-            if value is None:
-                continue
-            rendered = str(value)+suffix
-            related = [r for r in rows if _compact(r).startswith(_compact(key)) and
-                       re.match(r'[\s,|:：=\t]',r[len(str(key)):])]
-            state = 'manual'
-            if len(related) == 1:
-                cells = _numbers(related[0][len(str(key)):])
-                if cells:
-                    state = 'mismatch' if _difference(_numbers(rendered),cells) else 'value_present'
-                    if state == 'mismatch':
-                        warnings.append(f'Chart row {key}: verify {series.get("name","")} {rendered} against the quoted row.')
-            points.append(dict(category=key,series=series.get('name',''),value=rendered,row_check=state))
-    return points
-
-
 def _refs(s):
     return {('Fig.' if k.lower().startswith('f') or k=='图' else 'Table ')+v.lower()
             for k,v in REF.findall(_norm(s))}
@@ -358,11 +332,13 @@ def verify(index, slides):
             stale.add(rec['path'])
             report['warnings'].append('Source missing or changed since indexing: '+rec['path'])
     for n, slide in enumerate(slides,1):
-        warnings, checks, grounded = [], [], []
+        warnings, checks, grounded, anchors = [], [], [], []
         contents = [slide.get(k,'') for k in ('title','subtitle','notes','claim')]
         body = slide.get('body') or []
         contents += [body] if isinstance(body,str) else body
-        contents += [v for row in slide.get('table') or [] for v in row]
+        table=slide.get('table') or []
+        contents.extend(v for row in table[:1] for v in row)
+        contents.extend(row[0] for row in table[1:] if row)
         figure = slide.get('figure') or {}
         figures = [figure] if figure else slide.get('figures',[])
         contents.extend(f.get('caption','') for f in figures)
@@ -410,6 +386,11 @@ def verify(index, slides):
                     continue
                 check.update(matched=True,field=field,normalized_offset=matches[0],occurrences=len(matches))
                 grounded.append(quote)
+                prefix=loc.split('!')[0]+'!' if '!' in loc else ''
+                first=next((u for u in rec['units'] if u['locator'].startswith(prefix)),unit)
+                lines=first['text'].splitlines()
+                anchors.append(dict(index=i,file=name,locator=loc,text=text,offset=matches[0],
+                                    quote=quote,header=lines[0] if lines and name.lower().endswith(('.csv','.tsv','.xlsx')) else None))
                 if len(_compact(quote)) < 4 or check['occurrences'] > 1:
                     warnings.append(f'Evidence {i}: short or repeated quote. Add identifying context.')
                 break
@@ -423,8 +404,10 @@ def verify(index, slides):
                         warnings.append(f'Evidence {i}: check {label} against its quote: '+', '.join(sorted(delta)))
         # Do not count the source footer as scientific text. Check it for figure IDs.
         quotes = '\n'.join(grounded)
-        points = _chart_rows(data,quotes,warnings)
-        contents.extend(p['value'] for p in points)
+        cells,directions=facts.compare(slide,anchors,warnings)
+        points=[dict(category=f['category'],series=f['metric'],value=f['display'],
+                     row_check=f['state'],target=f['target']) for f in cells if f['target'].startswith('chart:')]
+        contents.extend(f['display'] for f in cells if f['state']!='matched')
         visible = '\n'.join(str(x) for x in contents if x is not None)
         numbers = sorted(_difference(_numbers(visible), _numbers(quotes)))
         refs = sorted(_refs(visible+'\n'+str(slide.get('source','')))-_refs(quotes))
@@ -457,6 +440,7 @@ def verify(index, slides):
             details.append(image_info)
         image_info = details[0] if details else {}
         report['pages'].append(dict(page=n,checks=checks,warnings=warnings,figure=image_info,figures=details,chart_points=points,
+                                    fact_checks=cells,direction_checks=directions,
                                     review_numbers=numbers,review_references=refs))
         report['warnings'].extend(f'slide {n}: {msg}' for msg in warnings)
     return report

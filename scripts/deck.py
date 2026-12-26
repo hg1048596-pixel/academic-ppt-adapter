@@ -1,5 +1,6 @@
 """Editable slide compositor. All geometry in public reports uses points. No network or Office dependency."""
 from pathlib import Path
+from visual import area,clear_box,static_marks,collision
 from urllib.parse import unquote
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 import io, re, uuid, struct, hashlib, math, posixpath as pos, unicodedata
@@ -123,7 +124,9 @@ def describe(parts):
             num=re.search(r'(\d+)\.xml$',name)
             info['layouts'].append(dict(id=int(num.group(1)) if num else len(info['layouts'])+1,
                 name=lay.find(q('p:cSld')).get('name',''),type=lay.get('type','cust'),
-                path=name,master=master,theme=theme,placeholders=holes,marks=static))
+                path=name,master=master,theme=theme,placeholders=holes,marks=static,
+                size=info['size'],protected=static_marks(lay,info['size'])+(
+                    static_marks(m,info['size']) if lay.get('showMasterSp') not in ('0','false') else [])))
     if not info['layouts']:
         raise ValueError('No reachable layouts. Supply the original, editable .pptx or .potx')
     return info
@@ -197,8 +200,8 @@ def width(text):
 
 def fit(lines,box,want,minimum,gap=0):
     """Conservative line estimate only. Always inspect real rendered text afterwards."""
-    pt=float(want)
-    minimum=min(float(minimum),pt)
+    minimum=float(minimum)
+    pt=max(float(want),minimum)
     while True:
         n=0
         for text in lines:
@@ -242,19 +245,88 @@ def image(path):
     img.convert('RGBA').save(buf,'PNG')
     return buf.getvalue(),'png',img.size
 
-def choose(layouts,s,report):
+def choose(layouts,s,report,style=None):
+    """Respect a requested binding. Otherwise rank usable zones, not template file order."""
     if s.get('layout') is not None:
         selected=next((l for l in layouts if str(l['id'])==str(s['layout'])),None)
         if selected:
+            report['selection']={'mode':'explicit','id':selected['id']}
             return selected
         report['warnings'].append('Requested layout missing, selected by placeholder roles')
+    cfg={**(style or {}),**(s.get('style') or {})}
+    cover=s.get('kind')=='cover'
+    panels=len(s.get('figures') or []) or int(bool(s.get('figure')))
+    dest=('pic' if s.get('figure') or panels else 'tbl' if s.get('table') else
+          'chart' if s.get('chart_from') or s.get('chart') else None)
+    body=s.get('body') or []
+    lines=([s['subtitle']] if s.get('subtitle') else [])+([body] if isinstance(body,str) else body)
     def rank(l):
-        types=[p['type'] for p in l['placeholders']]
-        if s.get('kind')=='cover':
-            return 5*('ctrTitle' in types)+3*('subTitle' in types)+2*(l['type']=='title')+('title' in types)
-        n=sum(t in ('obj','body') for t in types)
-        return 5*('title' in types)+4*bool(n)+2*(n==1)+2*(l['type']=='obj')+int('ctrTitle' in types)
-    return max(layouts,key=rank)
+        W,H=l.get('size',(720,540))
+        prot=l.get('protected',[])
+        slots=l['placeholders']
+        ts=[p['type'] for p in slots]
+        kind=l.get('type','')
+        cells=[p for p in slots if p['type'] in ('obj','body','subTitle','chart','tbl','pic') and p['box']]
+        head=next((p for p in slots if p['type'] in ('title','ctrTitle')),None)
+        headbox=clear_box(head['box'],prot) if head and head['box'] else None
+        score=20 if head else -25
+        if headbox:
+            hpt=cfg.get('cover_pt',36) if cover else cfg.get('title_pt',30)
+            actual,height=fit([s.get('title','')],headbox,hpt,cfg.get('min_title_pt',22))
+            score-=max(0,float(hpt)-actual)
+            score-=min(28,max(0,(height-headbox[3])*.6))
+            score-=5*(1-area(headbox)/max(1,area(head['box'])))
+        elif head:score-=16
+        zones=[clear_box(p['box'],prot) for p in cells]
+        zones=[b for b in zones if b]
+        if any(p.get('attrs',{}).get('orient')=='vert' for p in slots):score-=28
+        if cover:
+            score+=30*('ctrTitle' in ts)+25*('subTitle' in ts)+15*(kind=='title')
+        elif dest:
+            score+=35*(dest in ts)+8*('obj' in ts)
+            score+=10*(kind in ('obj','tx','objOnly','chart','tbl'))
+            if not any(t in ('obj',dest) for t in ts):score-=30
+            if panels>1:
+                n=sum(p['type'] in ('pic','obj') for p in cells)
+                score+=30*(n==panels)+12*(n>=2)-8*(n==1)
+                if kind=='twoObj':score+=5
+                if n<2 and 'pic' in ts:score-=35
+            elif lines:
+                score+=15*(len(cells)==2)+5*(kind=='objTx')
+            else:
+                score-=8*max(0,len(cells)-1)
+            if zones:
+                exhibits=[b for p in cells if p['type'] in (dest,'obj')
+                          for b in [clear_box(p['box'],prot)] if b] or zones
+                largest=max(exhibits,key=area)
+                span=sum(area(b) for b in exhibits) if panels>1 else area(largest)
+                score+=min(18,23*span/(W*H))
+                if s.get('table'):
+                    # Reserve cell padding, plus a compact line per row at the table's minimum size.
+                    floor=float(cfg.get('min_table_pt',13))
+                    need=len(s['table'])*(floor*1.25+11)
+                    cols=len(s['table'][0])
+                    score-=min(40,max(0,need-largest[3])*.35)
+                    score-=min(20,max(0,cols*(floor*3+10)-largest[2])*.15)
+        else:
+            score+=14*(kind in ('obj','tx'))+8*(len(cells)==1)+10*('obj' in ts or 'body' in ts)
+            if s.get('kind')=='conclusion' and re.search(r'conclu|summary|closing|结论|总结',l.get('name',''),re.I):
+                score+=24
+            if zones:score+=16*max(area(b) for b in zones)/(W*H)
+        if lines:
+            roles=('subTitle','body','obj') if cover else ('body','obj','subTitle')
+            bodies=[b for role in roles for p in cells if p['type']==role
+                    for b in [clear_box(p['box'],prot)] if b]
+            if not bodies:score-=40
+            else:
+                zone=bodies[0] if dest or cover else max(bodies,key=area)
+                _,height=fit(lines,zone,cfg.get('body_pt',21),cfg.get('min_body_pt',16),cfg.get('gap_pt',10))
+                score-=min(40,max(0,(height-zone[3])*.6))
+        return round(score,3)
+    ranked=sorted(((rank(l),l) for l in layouts),key=lambda x:x[0],reverse=True)
+    report['selection']={'mode':'ranked','exhibit':dest,'panels':panels,
+                         'candidates':[dict(id=l['id'],score=k) for k,l in ranked[:4]]}
+    return ranked[0][1]
 
 def compose(parts,s,i,info,style,notesmaster,maxsource):
     W,H=info['size']
@@ -268,7 +340,27 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
 
     report={'page':i,'boxes':[],'warnings':[]}
     warn=report['warnings'].append
-    layout=choose(info['layouts'],s,report)
+    layout=choose(info['layouts'],s,report,style)
+    protected=layout.get('protected',[])
+    report['protected']=protected
+    report['adjustments']=[]
+    for key,default in (('min_body_pt',16),('min_title_pt',22),('min_table_pt',13)):
+        if (style or {}).get(key) is not None:
+            cfg[key]=max(float(style[key]),float(cfg.get(key,style[key])))
+    def reserve(role,b):
+        obstacles=list(protected)
+        if role in ('body','visual') or role.startswith('caption'):
+            obstacles.extend(dict(name=r['role'],box=r['box'],content=True) for r in report['boxes'])
+        hits=[m for m in obstacles if collision(b,m['box'],.05)]
+        if not hits:return b
+        safe=clear_box(b,obstacles)
+        if safe:
+            report['adjustments'].append(dict(role=role,before=b,after=safe,
+                  reason='avoid existing content' if any(m.get('content') for m in hits) else 'avoid template mark',
+                  marks=[m['name'] for m in hits]))
+            return safe
+        warn(role+' has no free area around artwork or existing content')
+        return b
     report.update(layout=layout['id'],layout_path=layout['path'],master=layout['master'],theme=layout['theme'])
     sld,sp=tree('sld')
     rel=E.Element(q('pkg:Relationships'))
@@ -286,8 +378,8 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
         x,y,w,h=map(float,b)
         if not all(map(math.isfinite,(x,y,w,h))) or min(x,y)<-.1 or w<=0 or h<=0 or x+w>W+.1 or y+h>H+.1:
             warn(role+' invalid or outside canvas, using fallback box')
-            return list(default)
-        return [x,y,w,h]
+            return reserve(role,list(default))
+        return reserve(role,[x,y,w,h])
     def record(role,box,ph,pt=None,**extra):
         report['boxes'].append(dict(role=role,box=[round(x,3) for x in box],pt=pt,
             idx=ph['idx'] if ph else None,placeholder=ph['type'] if ph else None,**extra))
@@ -295,9 +387,15 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
         if not isinstance(lines,list):
             lines=[lines]
         lines=[z for t in lines for z in value(t).split('\n')]
-        pt,est=fit(lines,box,want,minimum,gap)
+        # Office can round 16 pt to 15.987 pt in a PDF. Protect a raised or fitted floor.
+        threshold=float(minimum)
+        if role=='body' and (float(want)<threshold or cfg.get('min_body_pt') is not None):
+            threshold+=.1
+        pt,est=fit(lines,box,want,threshold,gap)
         if est>box[3]+.1:
             warn(f'{role} overflow risk: estimated {est} pt in {box[3]:.1f} pt; edit copy or box')
+        if pt>float(want):
+            report['adjustments'].append(dict(role=role,before=want,after=pt,reason='minimum point size'))
         if pt<float(want):
             report.setdefault('fit',[]).append({'role':role,'from':want,'to':pt})
         record(role,box,ph,pt,estimated_height=est)
@@ -354,25 +452,7 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
             if right>left:
                 fb[0]=nb[0]+nb[2]+5
             fb[2]=max(16,left,right)
-        # Keep compact static logo or institutional text in a footer clear.
-        # Full-bleed images and bands are backgrounds, never treated as obstacles.
-        if not cfg['boxes'].get('source'):
-            master=next(m for m in info['masters'] if m['path']==layout['master'])
-            for mark in layout['marks']+master['marks']:
-                u,v,r,t=mark['box']
-                if not (0<r<.48*W and 0<t<.23*H and
-                        (mark['text'] or mark.get('kind')=='pic')):
-                    continue
-                if min(v+t,fb[1]+fb[3])-max(v,fb[1])<2 or min(u+r,fb[0]+fb[2])-max(u,fb[0])<2:
-                    continue
-                available=max(u-fb[0]-6,fb[0]+fb[2]-u-r-6)
-                if available>=min(.23*W,maxsource[layout['id']]):
-                    if fb[0]+fb[2]-u-r-6>u-fb[0]-6:
-                        fb[0]=u+r+6
-                    fb[2]=available
-                    report.setdefault('adjustments',[]).append('source moved clear of '+mark['name'])
-                else:
-                    warn('Inspect source against template artwork: '+mark['name'])
+        fb=reserve('source',fb)
         text('source',source,fb,foot,cfg.get('source_pt',10),9,'l')
         if fb[1]>.7*H:
             floor=min(floor,fb[1]-6)
@@ -552,7 +632,10 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
         weights=[min(30,max(5,max(width(row[k]) for row in table))) for k in range(cols)]
         widths=[A*(.35/cols+.65*v/sum(weights)) for v in weights]
         pt=float(cfg.get('table_pt',17))
-        limit=min(pt,float(cfg.get('min_table_pt',13)))
+        limit=float(cfg.get('min_table_pt',13))
+        if pt<limit:
+            report['adjustments'].append(dict(role='table',before=pt,after=limit,reason='minimum point size'))
+            pt=limit
         while True:
             heights=[max(fit([str(c)],[0,0,cw-10,B],pt,pt)[1] for c,cw in zip(row,widths))+9 for row in table]
             if sum(heights)<=B or pt<=limit:
@@ -713,7 +796,7 @@ def build(template, slides, dest, style=None):
     # A long citation widens the source rail for the whole layout, not only one slide.
     maxsource={}
     for s in slides:
-        key=choose(info['layouts'],s,{'warnings':[]})['id']
+        key=choose(info['layouts'],s,{'warnings':[]},style)['id']
         pt=float((s.get('style') or {}).get('source_pt',(style or {}).get('source_pt',10)))
         maxsource[key]=max(maxsource.get(key,0),width(s.get('source',''))*pt*1.05+4)
     for i,s in enumerate(slides,1):

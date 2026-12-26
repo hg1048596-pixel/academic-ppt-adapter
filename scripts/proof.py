@@ -2,6 +2,7 @@
 No authoring library or network required. Geometry is in points, pages are 1-based.
 """
 import hashlib
+from visual import collision, measured, static_marks
 from io import BytesIO
 import os
 import posixpath as pp
@@ -114,7 +115,7 @@ def report_members(z, owner, query):
             if el.get(RID) in links}
 
 
-def _check_slide(z, ref, part, plan, page, size, assets):
+def _check_slide(z, ref, part, plan, page, size, assets, style=None):
     warnings = page["warnings"]
     slide = ET.fromstring(z.read(part))
     layer = _first(z, part, "slideLayout")
@@ -154,6 +155,11 @@ def _check_slide(z, ref, part, plan, page, size, assets):
         warnings.append("hidden slide")
     if slide.get("showMasterSp") in ("0", "false"):
         warnings.append("master artwork disabled")
+    layout_root=ET.fromstring(z.read(layer)) if layer else None
+    page['protected']=static_marks(layout_root,size)
+    if (master and layout_root is not None and layout_root.get('showMasterSp') not in ('0','false')
+            and slide.get('showMasterSp') not in ('0','false')):
+        page['protected'].extend(static_marks(ET.fromstring(z.read(master)),size))
     layout_ph = _placeholders(ET.fromstring(z.read(layer))) if layer else {}
     mast_ph = _placeholders(ET.fromstring(z.read(master))) if master else {}
     boxes = page["boxes"] = []
@@ -199,7 +205,19 @@ def _check_slide(z, ref, part, plan, page, size, assets):
         for other in boxes:
             if _overlap(box, other["pt"]):
                 warnings.append("box overlap, inspect: " + name + " / " + other["name"])
-        boxes.append(dict(name=name, kind=kind, pt=box, geometry=origin))
+        for mark in page['protected']:
+            if collision(box,mark['box']):
+                warnings.append('box crosses template mark: '+name+' / '+mark['name'])
+        record=dict(name=name,kind=kind,pt=box,geometry=origin)
+        if kind in ('sp','graphicFrame') and _text(shape):
+            record['label']=_text(shape)
+            pts=[int(t.get('sz'))/100 for t in shape.findall('.//a:rPr',NS) if t.get('sz')]
+            if pts:record['min_xml_pt']=min(pts)
+            global_floor=(style or {}).get('min_body_pt')
+            floor=(plan.get('style') or {}).get('min_body_pt',global_floor if global_floor is not None else 16)
+            if global_floor is not None:floor=max(float(global_floor),float(floor))
+            if name=='body' and pts and min(pts)<float(floor)-.01:warnings.append('body XML below minimum')
+        boxes.append(record)
     if not any(p["bound"] and p["type"] not in ("dt", "ftr", "sldNum") for p in anchors):
         warnings.append("no bound content/title placeholder; document fallback")
     texts = _text(slide)
@@ -287,7 +305,7 @@ def _check_slide(z, ref, part, plan, page, size, assets):
             warnings.append("source picture bytes unmatched; inspect conversion or wrong figure")
 
 
-def _inspect(deck, template, slides, report):
+def _inspect(deck, template, slides, report, style=None):
     warnings = report["warnings"]
     with ZipFile(deck) as z, ZipFile(template) as ref:
         if len(z.namelist()) != len(z.NameToInfo):
@@ -323,7 +341,7 @@ def _inspect(deck, template, slides, report):
             report["pages"].append(page)
             try:
                 part = page["part"] = refs[item.get(RID)][1]
-                _check_slide(z, ref, part, plan, page, size, assets)
+                _check_slide(z, ref, part, plan, page, size, assets, style)
                 for box in page["boxes"]:
                     if box["kind"] == "sp" and re.search(r"title|标题|footer|页脚|source|^page$", box["name"], re.I):
                         groups[(page["layout"], box["name"])].append((page, box["pt"][:2]))
@@ -346,23 +364,66 @@ def _call(args, timeout=40):
     return proc.stdout
 
 
-def _pdf_data(pdf, temp, report):
+def _fitz():
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    return fitz
+
+
+def _read_page(fitz,page,report,slides,n,style):
+    scale=1500/max(page.rect.width,page.rect.height)
+    pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),alpha=False)
+    spans=[s for b in page.get_text("dict",flags=0)["blocks"] for l in b.get("lines",[])
+           for s in l["spans"] if s["text"].strip()]
+    if n<=len(report['pages']) and n<=len(slides):
+        row=report['pages'][n-1]
+        size=[page.rect.width,page.rect.height]
+        if any(abs(a-b)>1 for a,b in zip(size,report.get('size_pt',size))):
+            row['warnings'].append('PDF page size differs from slide')
+        try:
+            measured(row,slides[n-1],spans,pix,size,style)
+        except Exception as exc:
+            row['warnings'].append('glyph audit incomplete: '+str(exc))
+    return pix,spans
+
+
+def verify_pdf(pdf, slides, report, style=None):
+    """Reopen final PDF, using fresh _inspect output. No reliance on reported measurements."""
+    try:
+        fitz=_fitz()
+        with fitz.open(str(pdf)) as doc:
+            if len(doc)!=len(slides) or len(doc)!=len(report['pages']):
+                report['warnings'].append('PDF page count differs from slide count')
+            for n,page in enumerate(doc,1):
+                _,spans=_read_page(fitz,page,report,slides,n,style)
+                if n<=min(len(slides),len(report['pages'])):
+                    row=report['pages'][n-1]
+                    _compare(row,slides[n-1],page.get_text(),'pdf')
+                    if hasattr(page,'get_texttrace') and any(g==0 and u>32 and not chr(u).isspace()
+                            for run in page.get_texttrace() for u,g,*_ in run['chars']):
+                        row['warnings'].append('PDF uses glyph 0; inspect font coverage and re-render')
+                    if any(min(s['bbox'][:2]) < -2 or s['bbox'][2] > page.rect.width+2
+                           or s['bbox'][3] > page.rect.height+2 for s in spans):
+                        row['warnings'].append('PDF text outside canvas')
+    except Exception as exc:
+        report['warnings'].append('independent PDF audit incomplete: '+str(exc))
+    return report
+
+
+def _pdf_data(pdf, temp, report, slides, style=None):
     """Read page content from the actual exported bytes. Keep nulls for unmeasured facts."""
     tools = report["tools"]
     attempts = report["fallbacks"]
     try:
-        try:
-            import pymupdf as fitz
-        except ImportError:
-            import fitz
+        fitz=_fitz()
         tools["fitz"] = str(fitz.VersionBind)
         data = []
         with fitz.open(str(pdf)) as doc:
             for n, page in enumerate(doc, 1):
-                scale = 1500/max(page.rect.width, page.rect.height)
-                page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).save(str(temp/("p-%d.png"%n)))
-                spans = [s for b in page.get_text("dict", flags=0)["blocks"] for l in b.get("lines", [])
-                         for s in l["spans"] if s["text"].strip()]
+                pix,spans=_read_page(fitz,page,report,slides,n,style)
+                pix.save(str(temp/("p-%d.png"%n)))
                 images = page.get_image_info()
                 zero = None
                 if hasattr(page, "get_texttrace"):
@@ -375,6 +436,7 @@ def _pdf_data(pdf, temp, report):
                                     s["bbox"][2] > page.rect.width+2 or s["bbox"][3] > page.rect.height+2)))
         return data
     except Exception as e:
+        tools.pop("fitz",None)
         attempts.append("PyMuPDF: " + str(e))
         for p in temp.glob("p-*.png"):
             p.unlink()
@@ -438,8 +500,10 @@ def _pdf_data(pdf, temp, report):
     return data
 
 
-def _preview(pdf, temp, out, slides, report):
-    data = _pdf_data(pdf, temp, report)
+def _preview(pdf, temp, out, slides, report, style=None):
+    data = _pdf_data(pdf, temp, report, slides, style)
+    if 'fitz' not in report['tools'] or 'raster' in report['tools']:
+        report['warnings'].append('PDF glyph position, size and contrast not verified; install PyMuPDF or inspect manually')
     report["pdf_pages"] = len(data) or None
     pages = report["pages"]
     if not data or len(data) != len(pages):
@@ -532,7 +596,7 @@ def _preview(pdf, temp, out, slides, report):
             warn.append("PNG decode failed: " + str(e))
 
 
-def run(deck, template, slides, out_dir, work_dir):
+def run(deck, template, slides, out_dir, work_dir, style=None):
     """Return a JSON-serializable audit. 'ok' concerns mechanical checks only."""
     deck, template, out, work = [Path(x).resolve() for x in (deck, template, out_dir, work_dir)]
     result = dict(status="failed", pdf=None, previews=[], pages=[], warnings=[], tools={}, fallbacks=[],
@@ -543,7 +607,7 @@ def run(deck, template, slides, out_dir, work_dir):
         work.mkdir(parents=True, exist_ok=True)
         result["pptx_sha256"] = _digest(deck.read_bytes())
         result["template_sha256"] = _digest(template.read_bytes())
-        _inspect(deck, template, slides, result)
+        _inspect(deck, template, slides, result, style)
         result["status"] = "partial"
         office = shutil.which("soffice") or shutil.which("libreoffice")
         if not office:
@@ -566,7 +630,7 @@ def run(deck, template, slides, out_dir, work_dir):
             shutil.copyfile(pdf, out/pdf.name)
             result["pdf"] = pdf.name
             result["pdf_sha256"] = _digest(pdf.read_bytes())
-            _preview(pdf, temp, out, slides, result)
+            _preview(pdf, temp, out, slides, result, style)
         if not result["warnings"] and not any(pg["warnings"] for pg in result["pages"]):
             result["status"] = "ok"
     except Exception as e:
