@@ -262,6 +262,27 @@ def _compare_charts(record, slide, sources):
         warnings.append('cannot verify chart donor: '+str(ex))
 
 
+
+def _requested_append(n,old,possible,spec,task):
+    """Accept one explicitly requested literal addition, without ignoring other edits."""
+    if spec.get('from_pages')!=[n]:return []
+    changes=[e for e in spec.get('edits',[]) if isinstance(e,dict) and e.get('part')=='notes']
+    if len(changes)!=1:return []
+    before,after=(_plain(changes[0].get(k,'')) for k in ('before','after'))
+    if not before or old.count(before)!=1 or not after.startswith(before):return []
+    extra=after[len(before):].strip()
+    if not extra or extra in old:return []
+    for line in re.split(r'[;；\n]|(?<=[.。！？])\s+(?![”」])',task):
+        if re.search(r'\b(?:do not|never|must not)\b|禁止|不得|不可|勿',line,re.I):continue
+        page=re.search(PAGE,line,re.I)
+        if not page or int(page[1] or page[2])!=n:continue
+        if not re.search(r'\b(?:append|add|insert)\b|追加|添加|补充|插入',line,re.I):continue
+        if not re.search(r'\b(?:notes?|speaker cue|narration|script)\b|讲稿|备注|讲解',line,re.I):continue
+        if not any(_plain(q)==extra for q in re.findall(r'["“「]([^"”」]+)["”」]',line)):continue
+        expected=old.replace(before,after,1)
+        return [o['id'] for o in possible if o['kind']=='notes' and o['content']==expected]
+    return []
+
 def audit(start, dest, slides, case, task_text=''):
     """Return a JSON-safe object migration ledger and independent workbook checks."""
     report = dict(pages=[],warnings=[],mapping=[],source=[],scope={})
@@ -316,6 +337,12 @@ def audit(start, dest, slides, case, task_text=''):
             key = item['id']
             mandatory = key in required
             targets, state = _candidates(item, possible, used if mandatory else set())
+            if (item['kind']=='notes' and not targets and n<=len(slides) and len(mapped)==1
+                    and key not in changes and not case.get('preserve_objects')
+                    and isinstance(case.get('constraints',{}),dict) and not case.get('constraints',{}).get('preserve_objects')):
+                task='\n'.join([str(task_text)]+[str(case.get(k,'')) for k in ('task','request','instructions','prompt','brief','description','requirements')])
+                targets=_requested_append(n,item['content'],possible,slides[n-1],task)
+                if targets:state='original_retained_with_requested_append'
             row = dict(source=key,required=mandatory,targets=targets,status=state)
             warnings = mapped[0]['warnings'] if mapped else errors
             if key in changes:

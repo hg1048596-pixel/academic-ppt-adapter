@@ -2,6 +2,7 @@
 No authoring library or network required. Geometry is in points, pages are 1-based.
 """
 import hashlib
+import typography
 from visual import collision, measured, static_marks
 from io import BytesIO
 import os
@@ -242,7 +243,10 @@ def _check_slide(z, ref, part, plan, page, size, assets, style=None):
         warnings.append("speaker notes missing or mismatched")
     links = _rels(z, part)
     charts = page["charts"] = []
-    for node in slide.findall(".//p:graphicFrame/a:graphic/a:graphicData/c:chart", NS):
+    for frame in slide.findall(".//p:graphicFrame", NS):
+        node = frame.find("a:graphic/a:graphicData/c:chart", NS)
+        if node is None:
+            continue
         target = links.get(node.get(RID))
         if not target or target[0] != "chart" or target[1] not in z.NameToInfo:
             warnings.append("native chart relationship missing or external")
@@ -250,7 +254,8 @@ def _check_slide(z, ref, part, plan, page, size, assets, style=None):
         path = target[1]
         xml = z.read(path)
         root = ET.fromstring(xml)
-        chart = dict(part=path, sha256=_digest(xml), workbook=None)
+        chart = dict(part=path, sha256=_digest(xml), workbook=None, box=_box(frame),
+                     expected=typography.labels(root, NS))
         charts.append(chart)
         if root.find("c:chart/c:plotArea", NS) is None:
             warnings.append("missing chart plot area")
@@ -274,6 +279,9 @@ def _check_slide(z, ref, part, plan, page, size, assets, style=None):
         warnings.append("no native chart bound to slide")
     media = page["media"] = []
     for pic in slide.findall(".//p:pic", NS):
+        info = pic.find("./*/p:cNvPr", NS)
+        if info is not None and info.get("name", "").startswith("template-mark-"):
+            continue
         blip = pic.find(".//a:blip", NS)
         target = links.get(blip.get("{%s}embed" % NS["r"])) if blip is not None else None
         if not target or target[1] not in z.NameToInfo:
@@ -384,6 +392,8 @@ def _read_page(fitz,page,report,slides,n,style):
             row['warnings'].append('PDF page size differs from slide')
         try:
             measured(row,slides[n-1],spans,pix,size,style)
+            theme=report['template_components'].get(row.get('theme'),{}).get('families',{})
+            typography.verify(row,slides[n-1],spans,pix,size,style,theme)
         except Exception as exc:
             row['warnings'].append('glyph audit incomplete: '+str(exc))
     return pix,spans

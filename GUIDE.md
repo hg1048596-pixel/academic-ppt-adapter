@@ -1,6 +1,6 @@
 # 使用、验证与复跑
 
-版本 2.0.0。入口为 SKILL.md，所有处理脚本均在 scripts/ 中，均为本作品源码。无需账号、联网服务或私有字体包。评测时让 Agent 根据真实输入写页级计划，程序负责排版、导出和机械检查。
+版本 3.0.0。入口为 SKILL.md，所有处理脚本均在 scripts/ 中，均为本作品源码。无需账号、联网服务或私有字体包。评测时让 Agent 根据真实输入写页级计划，程序负责排版、导出和机械检查。
 
 ## 环境与路径
 
@@ -15,7 +15,35 @@ fc-match 'Noto Sans CJK SC'
 
 本地如需安装，可在隔离环境从 PyPI 用 `python3 -m pip install "lxml>=4.9" "Pillow>=10" "PyMuPDF>=1.24"`，Ubuntu 可从系统软件源安装 libreoffice-impress、poppler-utils、fontconfig、fonts-noto-cjk。仅在允许安装时执行。评测先用预置工具。离线缺依赖时保留能完成的部分。PDF 提取还可回退 pypdf 或 pdfplumber。字体匹配要看命令实际返回的家族，不能只看退出码。
 
-PPTX/POTX 模板需为无宏、未加密、包含实际母版与版式的普通 Transitional OOXML。保留品牌图、页脚线和装饰在母版或版式中。只放在示例页上的装饰不会自动进入新演示。先检查模板示例页和母版的区别。必须保留的页级图片可从 sources.json 的 media 取出重放。起始稿用于提取与逐页迁移，动画、切换、审阅批注、公式对象、SmartArt 与链接视频不会自动迁移。若案例要求保留此类对象，另行在工作副本处理并复核，未完成要报告。
+PPTX/POTX 模板需为无宏、未加密、包含实际母版与版式的普通 Transitional OOXML。保留品牌图、页脚线和装饰在母版或版式中。单独清点示例页上的机构字标与图片。先检查模板示例页和母版的区别。必须保留的页级图片可从 sources.json 的 media 取出重放。起始稿用于提取与逐页迁移，动画、切换、审阅批注、公式对象、SmartArt 与链接视频不会自动迁移。若案例要求保留此类对象，另行在工作副本处理并复核，未完成要报告。
+
+## 局部编辑与跨模板迁移
+
+同一原稿仅局部改字时，计划顶层写 `"mode":"native"`，`start` 和 `template` 指向同一原稿，保留原页数和放映顺序。各页按下方常规计划写出编辑后应有的内容，`from_pages` 为只含自身原页码的数组。不动的页写 `"edits":[]`。要改的页可按如下方式标明原串和目标串。每项均以原稿为基准。
+
+```json
+{"from_pages":[2],"edits":[{"part":"slide","before":"Observed range","after":"Observed range in the pilot"},{"part":"notes","before":"Read the range.","after":"Read the range. The sample is small."}]}
+```
+
+只编辑同一段落内唯一匹配的普通文本或已有备注正文，必要时用 shape_id 指定对象。不能跨字段、换行、段落、表格或图表。多级组合、批注和动画要单独复核。遇重名、冲突或输入损坏会停止。没有可见来源时，保留页面原状，在 evidence 记出处。此模式不增补正文、不重排、不重建图表。核对 verification.json.native_edit 的 edited_parts 与 unchanged_parts，所有非目标部件应保持解压后字节相同。改多个样式段时核对首段样式。
+
+新建或换模板省略 mode。可先执行 `python3 scripts/atlas.py TEMPLATE --work WORK`，按放映页号查看每张样页的缩略图。仅有版式的模板没有样页，直接查 layouts.json。每页可用 `sample_page`（从 1 起）选择真实示范页。省略 layout 时跟随该页版式。默认自动带入可辨认的机构字标和重复边角图，有歧义时查 samples[].objects，用 `keep_marks` 指定对象 ID 数组。空数组表示不迁入示范页图文。固定标记与课题标题要分开核实，只沿用确认需要的部件。可编辑字标、内嵌图片按原始几何保留，含外链、动作或占位符的复杂对象需另行检查。不能仅从图册判断完整性，最终看 PDF 和 verification.json.branding。
+
+## 从原始要求追到成品
+
+用 coverage 记录**指定位置**的关键语句。例如以下记录要求把原文的限制显示在末页正文，并在该页 evidence 引用原句。
+
+```json
+{"coverage":[{"file":"method.txt","locator":"L1-L4","quote":"We did not test other devices or report confidence intervals.","page":"last","field":"body","text":"The study did not test other devices."}]}
+```
+
+page 用页号或 last；field 可选 body、visible、notes。text 省略时检查原句。脚本对照引文、原件哈希、PPTX 中的相应文本及导出 PDF。转述仍要人工查语义。原案例的 required_statements 可接受同样格式。程序只识别部分中英文任务描述，不能替代读原文。正文在 PDF 有文本但被遮挡时仍可能命中，须实际查看预览。
+
+自动修复有严格边界。精确单一来源中数值发生置换，或表格中同一类单位后缀误写，且复核可完全通过，才恢复原值；派生、换算、舍入等情况应在计划中指定 `"auto_values":false`，逐格提供依据。比较标题只处理两组、全系列同向、无歧义的简单句。图片归位要求同一 PDF 页，图号、原始图注和原文引文唯一对应，重裁产生完全相同的图像。可用 `"auto_science":false` 保持原题指定的标题与图序。遇明确的指定页原句要求，仅在短句有唯一高匹配候选时尝试补入，跨语言或需要转述时用 `"auto_quote":false` 并填写译文与定位。上述开关只禁用自动改写，复核仍运行。首先核对原文，再逐项检查 run.json.source_repairs 和 verification.json。
+
+图内文字可由 style.chart_pt 指定目标、min_chart_pt 给出最小字号。保留的旧图表需按要求保持字节一致，无法同时满足时明确列出冲突。proof.json 的 pages[].charts[].labels 提供图内类别、图例与刻度的实测记录，font_audit 比较字体。禁止替换时给出 `"strict_fonts":true` 和所需字族，指定字体不可用时保留待核查状态，安装有权限使用的字体后重新导出。没有指定严格字体时记录回退并检查换行和字符缺失。
+
+工作流参考 [Anthropic 的模板检查](https://github.com/anthropics/skills/blob/main/skills/pptx/SKILL.md)、[PPT Master 的编辑范围判断](https://github.com/hugohe3/ppt-master/blob/main/skills/ppt-master/workflows/routing.md)、[K-Dense 的科研叙事和逐页证据](https://github.com/K-Dense-AI/scientific-agent-skills/blob/main/docs/skill-guides/scientific-slides.md) 及 [Anthropic 的并列测试方法](https://github.com/anthropics/skills/blob/main/skills/skill-creator/SKILL.md)。独立实现，无需下载这些项目。
 
 ## 最小调用示例
 
@@ -60,7 +88,7 @@ python3 scripts/review.py "$D/out" --case "$D/input/case.json"
 | slides | 按放映顺序排列的页对象。 |
 | result | 对原 output_contract 的额外映射，可含嵌套字典或数组。支持下列完整字符串替换。 |
 
-每页至少写 kind、title、source、notes、seconds、evidence、uncertainty。正文用 body 字符串数组，副标题用 subtitle。kind 可用 cover、content、figure、table、conclusion。layout 为 layouts.json 的数字 id，省略时按展品类型、面板数、可用面积、预计行数和静态标识占用评分，硬性版式必须显式给出。from_pages 为起始页码数组，允许合并、拆页。可补充 claim、transition、change、rationale、acceptable_range、alternatives、review 等，原样进入 evidence.json。每项 evidence 用 file、locator、quote、claim，额外可写 section、panel、denominator、formula 和数值容差。未指定容差时对原值逐项核对，派生数另列算式及舍入差。封面、目录、总结同样标注依据。
+每页至少写 kind、title、source、notes、seconds、evidence、uncertainty。原稿局部编辑且原无页脚时可省略 source。正文用 body 字符串数组，副标题用 subtitle。kind 可用 cover、content、figure、table、conclusion。layout 为 layouts.json 的数字 id，省略时按展品类型、面板数、可用面积、预计行数和静态标识占用评分，硬性版式必须显式给出。from_pages 为起始页码数组，允许合并、拆页。可补充 claim、transition、change、rationale、acceptable_range、alternatives、review 等，原样进入 evidence.json。每项 evidence 用 file、locator、quote、claim，额外可写 section、panel、denominator、formula 和数值容差。未指定容差时对原值逐项核对，派生数另列算式及舍入差。封面、目录、总结同样标注依据。
 
 例如原题要 deliverable、page_map、script、revisions，可用以下映射。内置变量还有 $case_id、$summary、$slides、$artifacts、$pdf、$previews、$sources、$uncertainty、$constraints、$render_log、$warnings。$slides 带逐页放置和复核结果，$evidence 是精简的逐页来源。相对路径的基准为输出目录。
 

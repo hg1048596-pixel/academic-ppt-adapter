@@ -84,12 +84,20 @@ def audit(folder, original_case=None):
         if isinstance(row.get('body'),str):row['body']=[row['body']]
         if 'min_body_pt' in row.get('style',{}):
             row['style']['min_body_pt']=max(row['style']['min_body_pt'],facts['expected'].get('min_body_pt',0))
+    import typography, coverage_map, branding, science_guard
+    typography.apply(case,task,style,slides)
     fresh={'warnings':[],'pages':[]}
     if template.is_file():
         proof._inspect(path,template,slides,fresh,style=style)
         if log.get('pdf') and (base/log['pdf']).is_file():
             proof.verify_pdf(base/log['pdf'],slides,fresh,style=style)
         collect(fresh)
+        if plan.get('mode')=='native':
+            import native_edit
+            if not plan.get('start') or Path(plan['start']).resolve()!=template.resolve():
+                issues.append('native editing requires the starting deck as template')
+            issues.extend(native_edit.audit(template,path,slides,style).get('warnings',[]))
+        else:issues.extend(branding.audit(template,path,slides,style).get('warnings',[]))
     else:issues.append('original template unavailable')
     sources=plan.get('sources',[])
     req=case_rules.compare(facts,plan,fresh.get('slide_count'),template=template,initial=plan.get('start'),sources=sources)
@@ -100,7 +108,15 @@ def audit(folder, original_case=None):
     with tempfile.TemporaryDirectory(prefix='evidence-review-') as tmp:
         idx=source_api.index_files([str(p) for p in sources if Path(p).is_file()],tmp)
         collect(idx)
-        issues.extend(source_api.verify(idx,bound)['warnings'])
+        verified=source_api.verify(idx,bound)
+        issues.extend(verified['warnings'])
+        issues.extend(science_guard.audit(bound,idx,path).get('warnings',[]))
+        duties=coverage_map.requirements(case,task,facts,idx,plan)
+        duty_report=coverage_map.audit(duties,idx,verified,path,base/log['pdf'] if log.get('pdf') else None)
+        issues.extend(duty_report['warnings'])
+        for n,(published,planned) in enumerate(zip(evidence,slides),1):
+            if published.get('evidence')!=planned.get('evidence'):
+                issues.append(f'page {n}: published anchors differ from verified plan')
     rows=[]
     for i,(s,r) in enumerate(zip(evidence,log['pages']),1):
         checks=s.get('verification',{}).get('checks',[])

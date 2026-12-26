@@ -53,7 +53,24 @@ def cache(parent,role,kind,formula,values):
     for j,v in enumerate(values):
         if v is not None:sub(sub(c,'c:pt',idx=j),'c:v').text=str(v)
 
-def create(parts,types,idx,c,source):
+def _font(node,style):
+    pt=float(style.get('chart_pt',14))
+    lower=float(style.get('min_chart_pt',0))
+    # Leave room for Office/PDF unit conversions when enforcing a hard floor.
+    node.set('sz',str(round(100*max(pt,lower+.1))))
+    for key,tag in (('font','a:latin'),('ea_font','a:ea')):
+        if style.get(key):
+            sub(node,tag,typeface=style[key])
+
+def _label_style(node,style):
+    tx=sub(node,'c:txPr')
+    sub(tx,'a:bodyPr')
+    sub(tx,'a:lstStyle')
+    p=sub(tx,'a:p')
+    _font(sub(sub(p,'a:pPr'),'a:defRPr'),style)
+
+def create(parts,types,idx,c,source,style=None):
+    style=style or {}
     kind=c.get('type','column')
     if kind not in ('line','column','bar'):raise ValueError('chart type needs line, column or bar')
     cats=list(map(str,c['categories']))
@@ -103,9 +120,12 @@ def create(parts,types,idx,c,source):
                 rich=sub(sub(title,'c:tx'),'c:rich')
                 sub(rich,'a:bodyPr')
                 sub(rich,'a:lstStyle')
-                sub(sub(sub(rich,'a:p'),'a:r'),'a:t').text=unit
+                run=sub(sub(rich,'a:p'),'a:r')
+                _font(sub(run,'a:rPr'),style)
+                sub(run,'a:t').text=unit
                 sub(title,'c:overlay',val=0)
         sub(ax,'c:tickLblPos',val='nextTo')
+        _label_style(ax,style)
         sub(ax,'c:crossAx',val=102 if cat else 101)
         sub(ax,'c:crosses',val='autoZero')
         if not cat:sub(ax,'c:crossBetween',val='between')
@@ -113,11 +133,13 @@ def create(parts,types,idx,c,source):
         legend=sub(ch,'c:legend')
         sub(legend,'c:legendPos',val='b')
         sub(legend,'c:overlay',val=0)
+        _label_style(legend,style)
     sub(ch,'c:plotVisOnly',val=1)
     sub(ch,'c:dispBlanksAs',val='gap')
     path=f'ppt/charts/series-{idx}.xml'
     targetbook=f'ppt/embeddings/series-{idx}.xlsx'
     rr=E.Element(q('pkg:Relationships'))
+    _label_style(root,style)
     ext=sub(root,'c:externalData')
     ext.set(q('r:id'),link(rr,'package','../embeddings/'+pos.basename(targetbook)))
     sub(ext,'c:autoUpdate',val=0)
@@ -176,7 +198,7 @@ def install(path,slides):
             tree=slide.find('p:cSld/p:spTree',NS)
             slot=next(el for el in tree.findall('p:sp',NS) if el.find('p:nvSpPr/p:cNvPr',NS).get('name')=='chart-slot')
             xf=slot.find('p:spPr/a:xfrm',NS)
-            name=create(parts,ct,i,s['chart'],s.get('source','')) if s.get('chart') else transfer(parts,ct,i,s['chart_from'])
+            name=create(parts,ct,i,s['chart'],s.get('source',''),s.get('style')) if s.get('chart') else transfer(parts,ct,i,s['chart_from'])
             rr=parse(parts[relfile(ref)])
             rid=link(rr,'chart',pos.relpath(name,'ppt/slides'))
             frame=shape(tree,'Editable chart',kind='graphicFrame')

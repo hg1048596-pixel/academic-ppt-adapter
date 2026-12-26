@@ -132,7 +132,9 @@ def describe(parts):
     return info
 
 def inspect_template(path):
-    return describe(read_parts(path))
+    import branding
+    parts=read_parts(path)
+    return branding.scan(parts,describe(parts))
 
 def tree(kind):
     root=E.Element(q('p:'+kind))
@@ -253,6 +255,12 @@ def choose(layouts,s,report,style=None):
             report['selection']={'mode':'explicit','id':selected['id']}
             return selected
         report['warnings'].append('Requested layout missing, selected by placeholder roles')
+    if s.get('sample_page') is not None:
+        sample=str(s['sample_page'])
+        selected=next((l for l in layouts if sample in {str(p) for p in l.get('sample_pages',[])}),None)
+        if selected:
+            report['selection']={'mode':'sample','id':selected['id'],'sample_page':sample}
+            return selected
     cfg={**(style or {}),**(s.get('style') or {})}
     cover=s.get('kind')=='cover'
     panels=len(s.get('figures') or []) or int(bool(s.get('figure')))
@@ -341,7 +349,10 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
     report={'page':i,'boxes':[],'warnings':[]}
     warn=report['warnings'].append
     layout=choose(info['layouts'],s,report,style)
-    protected=layout.get('protected',[])
+    import branding
+    marks=branding.select(info,layout,s,i,report)
+    report['sample_marks']=marks
+    protected=layout.get('protected',[])+marks
     report['protected']=protected
     report['adjustments']=[]
     for key,default in (('min_body_pt',16),('min_title_pt',22),('min_table_pt',13)):
@@ -665,6 +676,7 @@ def compose(parts,s,i,info,style,notesmaster,maxsource):
                 run(par,c,pt,cfg,bold=not j,color='tx1' if j else 'bg1')
                 prop=sub(tc,'a:tcPr',marL=5*EMU,marR=5*EMU,marT=2*EMU,marB=2*EMU,anchor='ctr')
                 sub(sub(prop,'a:solidFill'),'a:schemeClr',val='bg1' if j else 'tx1')
+    if marks:branding.place(info,marks,sp,rel)
     slide=f'ppt/slides/slide{i}.xml'
     parts[slide]=xml(sld)
     parts[relfile(slide)]=xml(rel)
@@ -746,7 +758,10 @@ def build(template, slides, dest, style=None):
     parts=read_parts(template)
     if 'ppt/vbaProject.bin' in parts:
         raise ValueError('Use a macro-free PPTX or POTX template')
-    info=describe(parts)
+    import branding
+    raw={}
+    info=branding.scan(parts,describe(parts),raw)
+    info['_sample_raw']=raw
     pres=parse(parts[PRES])
     rel=parse(parts[relfile(PRES)])
     types=parse(parts['[Content_Types].xml'])

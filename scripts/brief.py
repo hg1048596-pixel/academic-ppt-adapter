@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 sys.dont_write_bytecode=True
 import case_rules, result_schema, delivery
 from result_schema import contract_keys, validate_type
-VERSION='2.0.0'
+VERSION='3.0.0'
 HERE=Path(__file__).resolve().parent
 
 def read(p):
@@ -58,6 +58,8 @@ def scan(a,case,work):
              sources=compact(idx),warnings=idx.get('warnings',[]),templates=list(templates))
     obj['requirements']=case_rules.extract(case,a.case,case_rules.read_task(a.case))
     obj['schema']=result_schema.normalize(case.get('output_contract',{}))
+    import coverage_map
+    obj['source_duties']=coverage_map.obligations(case,case_rules.read_task(a.case),obj['requirements'],idx)
     save(work/'inventory.json',obj)
     print(json.dumps(dict(work=str(work),case_id=obj['case_id'],files=len(files),fields=obj['field_hints'],templates={k:len(v.get('layouts',[])) for k,v in templates.items()},sources=obj['sources'],warnings=obj['warnings']),ensure_ascii=False,indent=2))
 
@@ -73,10 +75,15 @@ def overlay(style,patch):
         merged[k]=overlay(merged.get(k),v) if isinstance(v,dict) else v
     return merged
 
-def compile_deck(template,ms,style,dest,stage,work,checkpoint=None):
+def compile_deck(template,ms,style,dest,stage,work,checkpoint=None,edit=False):
     import deck, charts, proof
-    reports=deck.build(str(template),ms,str(dest),style=style)
-    native=charts.install(dest,ms) if any(s.get('chart_from') for s in ms) else []
+    if edit:
+        import native_edit
+        reports=native_edit.build(template,ms,dest,style)
+        native=[]
+    else:
+        reports=deck.build(str(template),ms,str(dest),style=style)
+        native=charts.install(dest,ms) if any(s.get('chart_from') for s in ms) else []
     if checkpoint:checkpoint()
     try:
         check=proof.run(dest,template,ms,stage,work,style=style)
@@ -96,7 +103,7 @@ def assemble(a,case,plan,work,out,start):
     cid=case.get('case_id',case.get('id'))
     if cid is None:raise ValueError('case_id missing, check original case')
     alerts=list(facts['conflicts'])
-    manuscript=copy.deepcopy(plan['slides'])
+    manuscript=plan['slides']
     if not manuscript:raise ValueError('empty slides')
     template=resolve(plan['template'])
     sources=[resolve(s) for s in plan.get('sources',[])]
@@ -138,6 +145,20 @@ def assemble(a,case,plan,work,out,start):
             for p in inputs:
                 if str(p) in snap and (not p.is_file() or sha(p)!=snap[str(p)]):alerts.append('changed since scan: '+str(p))
     save(work/'selected.json',idx)
+    import science_guard, coverage_map, branding, typography
+    duties=coverage_map.requirements(case,task_text,facts,idx,plan)
+    edit=plan.get('mode')=='native'
+    if edit and initial!=template:raise ValueError('native editing requires the starting deck as template')
+    repairs=[] if edit else coverage_map.prepare(plan,duties,idx)
+    import reconcile
+    repairs.extend(reconcile.prepare(plan,idx,case_rules.text_of(case,task_text)))
+    if plan.get('mode')!='native' and plan.get('auto_science') is not False:
+        repairs.extend(science_guard.prepare(plan,idx,resolve))
+    manuscript=copy.deepcopy(plan['slides'])
+    typography.apply(case,task_text,style,manuscript)
+    if repairs:
+        for item in repairs:
+            plan.setdefault('changes',[]).append('Source reconciliation: '+json.dumps(item,ensure_ascii=False,default=str))
     alerts+=idx.get('warnings',[])
     pages=[]
     placed=set()
@@ -149,7 +170,7 @@ def assemble(a,case,plan,work,out,start):
             if not s['table'] or len(set(len(r) for r in s['table']))!=1:raise ValueError(f'page {i}: empty/ragged table')
             s['table']=[[str(v) for v in row] for row in s['table']]
         if not s.get('notes'):warnings.append('speaker notes missing')
-        if not s.get('source'):warnings.append('visible source missing')
+        if not edit and not s.get('source'):warnings.append('visible source missing')
         if not s.get('evidence'):warnings.append('evidence missing')
         if initial and not s.get('from_pages') and not s.get('change'):warnings.append('new page: explain change or link from_pages')
         if not s.get('uncertainty'):warnings.append('uncertainty unspecified')
@@ -243,10 +264,10 @@ def assemble(a,case,plan,work,out,start):
         details['artifact_sha256']={p.name:sha(p) for p in draft.iterdir() if p.is_file()}
         save(draft/'run.json',details)
         delivery.promote(draft,Path(a.out).resolve(),work/'history'/('draft-'+out.name))
-    report,native,check=compile_deck(template,manuscript,style,dest,out,work,first_draft)
+    report,native,check=compile_deck(template,manuscript,style,dest,out,work,first_draft,edit=edit)
     corrections=[]
     for r in check.get('pages',[]):
-        if not r.get('retry_style'):continue
+        if edit or not r.get('retry_style'):continue
         slide=manuscript[int(r['page'])-1]
         before=slide.get('style',{})
         slide['style']=overlay(before,r['retry_style'])
@@ -283,6 +304,16 @@ def assemble(a,case,plan,work,out,start):
     objects_report=objects.audit(initial,dest,manuscript,case,task_text)
     bound=objects.evidence_slides(manuscript,objects_report)
     verified=evidence.verify(idx,bound)
+    checked=coverage_map.audit(duties,idx,verified,dest,out/check['pdf'] if check.get('pdf') else None)
+    scientific=science_guard.audit(bound,idx,dest)
+    if edit:
+        import native_edit
+        brands=native_edit.audit(template,dest,manuscript,style)
+    else:brands=branding.audit(template,dest,manuscript,style)
+    for group in (checked,scientific,brands):
+        verified['warnings'].extend(group.get('warnings',[]))
+    verified.update(source_coverage=checked,scientific=scientific,branding=brands,source_repairs=repairs)
+    if edit:verified['native_edit']=verified.pop('branding')
     save(out/'verification.json',verified)
     alerts+=verified.get('warnings',[])
     merge('verification',verified.get('pages',[]))
@@ -290,6 +321,7 @@ def assemble(a,case,plan,work,out,start):
     merge('objects',objects_report['pages'])
     alerts.extend(objects_report.get('warnings',[]))
     obligations=case_rules.compare(facts,plan,check.get('slide_count'),template=template,initial=initial,sources=sources)
+    obligations['source_duties']=duties
     save(out/'requirements.json',obligations)
     alerts.extend(obligations['warnings'])
     save(out/'proof.json',check)
@@ -303,7 +335,7 @@ def assemble(a,case,plan,work,out,start):
     info=dict(version=VERSION,utc=datetime.now(timezone.utc).isoformat(),python=platform.python_version(),system=platform.system(),code_sha256=versions,
               inputs=[record(p) for p in dict.fromkeys(inputs)],case_id=cid,plan_sha256=sha(a.plan),constraints=spec,seconds_planned=total,changes=plan.get('changes',[]),
               omitted=plan.get('omit',{}),source_index=compact(idx),review=plan.get('review',{}),source_policy=plan.get('source_policy','see evidence.json'),
-              script='brief.py run PLAN --case CASE --work WORK --out OUTPUT',style=style,repair_pages=[v['page'] for v in corrections if v.get('accepted')])
+              script='brief.py run PLAN --case CASE --work WORK --out OUTPUT',source_repairs=repairs,style=style,repair_pages=[v['page'] for v in corrections if v.get('accepted')])
     replay=copy.deepcopy(plan)
     replay.update(template=str(template),sources=[str(p) for p in sources])
     if initial:replay['start']=str(initial)

@@ -295,34 +295,71 @@ def compare(slide,anchors,warnings):
                 except ArithmeticError:
                     warnings.append(f"{field}: numeric range requires verification.")
 
-    # Check a simple two-group directional headline independently of word overlap.
-    title=norm(slide.get('title',''))
-    for key in sorted(metrics):
-        cols=[f for f in facts if label(f['metric'])==key and f['state']!='manual']
-        if len(cols)!=2 or label(cols[0]['category'])==label(cols[1]['category']):continue
-        if len(metrics)>1 and key not in label(title):continue
-        low=re.search(r'\b(lower|less|smaller|shorter|fewer)\b|低于|较低|更低|更短|更少',title,re.I)
-        high=re.search(r'\b(higher|more|greater|larger|longer)\b|高于|较高|更高|更长|更多',title,re.I)
-        if bool(low)==bool(high):continue
-        prefix=title[:(low or high).start()]
-        if re.search(r'\b(no|not|never|without)\b|未|无|不|没有',prefix,re.I) or title.endswith(('?','？')):continue
-        ids=[i for i,c in enumerate(cols) if re.search(token(c['category']),prefix)]
-        if len(ids)!=1:continue
-        c,d=cols[ids[0]],cols[1-ids[0]]
+    # Re-evaluate explicit comparisons against BOTH the source and the rendered
+    # numbers. Each quantifier expands to separate tests, never a pooled mean.
+    for field,text in statements:
+        if not text:continue
+        for statement in re.split(r'[。；;\n]|(?<=[a-z])\.\s+',str(text)):
+            claims.extend(directions(field,statement,facts,warnings))
+    return facts,claims
+
+
+DIRECTION = re.compile(r'\b(higher|lower|greater|smaller|longer|shorter|fewer|more|less|larger)\b|'
+                       r'高于|低于|较低|较高|更低|更高|更短|更长|更少|更多|小于|大于',re.I)
+LOWER={'lower','less','smaller','shorter','fewer','低于','较低','更低','更短','更少','小于'}
+UNIVERSAL=re.compile(r'\b(both|all|each|every)\b|均(?!值|数|方|匀)|皆|都|所有|每(?:一)?(?:个|项|种|次|组)',re.I)
+
+
+def directions(field,text,observations,warnings):
+    if not observations:return []
+    text=norm(text)
+    terms=list(DIRECTION.finditer(text))
+    if len(terms)!=1 or re.search(r'\b(?:no|not|never|without|neither|whether|if|may|might|could)\b|未|无|不|没有|[?？]|假如|如果|是否',text,re.I):
+        return []
+    term=terms[0]
+    lower=term[0].casefold() in LOWER
+    pre=text[:term.start()]
+    all_groups={label(f['category']):f['category'] for f in observations}
+    if len(all_groups)!=2 or '' in all_groups:return []
+    def mentions(name,phrase):
+        # A and B can be labels. Never read an indefinite article as arm A.
+        flags=0 if len(norm(name))==1 else re.I
+        return re.search(token(name),phrase,flags)
+    groups=[key for key,name in all_groups.items() if mentions(name,pre)]
+    if len(groups)==2 and '比' in pre:
+        groups=[key for key,name in all_groups.items() if mentions(name,pre.split('比')[-2])]
+    if len(groups)!=1:return []
+    keys={label(f['metric']):f['metric'] for f in observations}
+    named=[k for k,v in keys.items() if v and re.search(token(v),text,re.I)]
+    all_metrics=UNIVERSAL.search(text)
+    if len(keys)>1 and not (named or all_metrics):return []
+    if len(keys)>1 and not named and re.search(r'\bboth\b',text,re.I) and len(keys)!=2:
+        warnings.append(field+': “both” does not identify which two displayed metrics to compare.')
+        return []
+    selected=named or list(keys)
+    checks=[]
+    for key in selected:
+        cols=[f for f in observations if label(f['metric'])==key]
+        if len(cols)!=2 or any(f['state']=='manual' or not f['sources'] for f in cols):
+            if all_metrics:warnings.append(field+': missing or ambiguous data for universal comparison: '+key)
+            continue
+        cols.sort(key=lambda f:label(f['category'])!=groups[0])
+        c,d=cols
+        if label(c['category'])==label(d['category']):continue
         try:
             x,y=[quantity(f['sources'][0]['value'],f['sources'][0]['unit']) for f in (c,d)]
-        except ArithmeticError:
+            a,b=[quantity(*scalar(f['display'],f['unit'])) for f in (c,d)]
+        except (ArithmeticError,TypeError):
             continue
         if x[0]!=y[0]:continue
-        ok=x[1]<y[1] if low else x[1]>y[1]
-        try:
-            a,b=[quantity(*scalar(f['display'],f['unit'])) for f in (c,d)]
-            shown=(a[1]<b[1] if low else a[1]>b[1]) if a[0]==b[0] else None
-        except ArithmeticError:
-            shown=None
-        claims.append(dict(subject=c['category'],other=d['category'],metric=c['metric'],
-                           direction='lower' if low else 'higher',matched=ok and shown is True,
-                           source_matches=ok,display_matches=shown))
-        if not ok:warnings.append('Headline direction conflicts with cited values: '+c['metric'])
-        elif shown is False:warnings.append('Headline direction conflicts with displayed values: '+c['metric'])
-    return facts,claims
+        ok=x[1]<y[1] if lower else x[1]>y[1]
+        shown=(a[1]<b[1] if lower else a[1]>b[1]) if a[0]==b[0] else None
+        checks.append(dict(subject=c['category'],other=d['category'],metric=c['metric'],field=field,
+                           statement=text,direction='lower' if lower else 'higher',
+                           relation='equal' if x[1]==y[1] else ('lower' if x[1]<y[1] else 'higher'),
+                           matched=ok and shown is True,source_matches=ok,display_matches=shown,
+                           sources=[f['sources'][0] for f in cols],targets=[c['target'],d['target']]))
+        prefix='Headline' if field=='title' else field
+        if not ok:warnings.append(prefix+' direction conflicts with cited values: '+c['metric'])
+        elif shown is False:warnings.append(prefix+' direction conflicts with displayed values: '+c['metric'])
+    return checks
