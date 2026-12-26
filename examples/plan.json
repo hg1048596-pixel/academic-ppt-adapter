@@ -1,0 +1,19 @@
+{
+  "template":"template.pptx",
+  "sources":["method.txt"],
+  "constraints":{"audience":"Lab colleagues","seconds":120,"count":4},
+  "summary":"B had a lower observed median time on one laptop. Other devices were not tested.",
+  "changes":["Reduced a synthetic timing note to a two-minute briefing."],
+  "uncertainty":["No interval estimates or cross-device tests."],
+  "result":{"talk":"$notes"},
+  "slides":[
+    {"kind":"cover","title":"Timing two sorting routines","subtitle":"A matched comparison on one laptop","notes":"Which routine took less time on the test laptop?","seconds":15,"source":"Illustrative timing note, opening","uncertainty":"One device only.",
+     "evidence":[{"file":"method.txt","locator":"L1-L4","quote":"Timing a sorting routine on one laptop.","claim":"Sorting time on one laptop"}]},
+    {"kind":"content","title":"The routines saw the same inputs","body":["We timed 12 matched batches on one laptop.","We kept the input order fixed across both routines."],"notes":"Matching the inputs makes the timing comparison easier to interpret. We still need to check how the test was timed.","seconds":30,"source":"Illustrative timing note, method","uncertainty":"Run order was not reported.",
+     "evidence":[{"file":"method.txt","locator":"L1-L4","quote":"We timed 12 matched batches on the same laptop with the same input order.","claim":"12 matched batches on the same laptop"}]},
+    {"kind":"table","title":"Routine B had a lower median time","table":[["Routine","Median time per batch"],["A","80 ms"],["B","65 ms"]],"notes":"Read the medians by row. They describe typical batch time and do not tell us which routine won every batch.","seconds":40,"source":"Illustrative timing note, medians","uncertainty":"No per-batch values.",
+     "evidence":[{"file":"method.txt","locator":"L1-L4","quote":"Median time per batch was 80 ms for A and 65 ms for B.","claim":"Median time was 80 ms for A and 65 ms for B."}]},
+    {"kind":"conclusion","title":"The comparison applies to this laptop","body":["The study did not test other devices.","Without confidence intervals, the precision of the estimates is unclear."],"notes":"A practical follow-up would repeat the timing on other devices and report the spread of the paired differences.","seconds":35,"source":"Illustrative timing note, limitations","uncertainty":"No evidence of generalizability.",
+     "evidence":[{"file":"method.txt","locator":"L1-L4","quote":"We did not test other devices or report confidence intervals.","claim":"Uncertain portability and precision."}]}
+  ]
+}

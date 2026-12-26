@@ -1,0 +1,4 @@
+Synthetic interface example. Timing a sorting routine on one laptop.
+We timed 12 matched batches on the same laptop with the same input order.
+Median time per batch was 80 ms for A and 65 ms for B.
+We did not test other devices or report confidence intervals.

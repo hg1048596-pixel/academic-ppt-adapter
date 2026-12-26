@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Read-only final check. Independently reopen the final package and compare to recorded evidence."""
+from pathlib import Path
+from zipfile import ZipFile
+import argparse, json, sys
+sys.dont_write_bytecode=True
+from brief import sha, read, contract_keys, validate_type
+import proof
+
+def audit(folder):
+    base=Path(folder).resolve()
+    issues=[]
+    run=read(base/'run.json')
+    final=read(base/'result.json')
+    plan=read(base/'plan.json')
+    log=read(base/'proof.json')
+    evidence=read(base/'evidence.json')
+    path=base/plan.get('deck','presentation.pptx')
+    if final.get('case_id')!=run['case_id']:issues.append('case_id changed')
+    if run.get('status')!='ok':issues.append('inspect run.json: '+str(run.get('status')))
+    for f,h in run['artifact_sha256'].items():
+        p=(base/f).resolve()
+        if base not in p.parents or not p.is_file() or sha(p)!=h:issues.append('changed or missing artifact: '+f)
+    for f,h in run['code_sha256'].items():
+        p=Path(__file__).resolve().parent/f
+        if not p.is_file() or sha(p)!=h:issues.append('script version differs: '+f)
+    for rec in run['inputs']:
+        p=Path(rec['path'])
+        if not p.is_file() or sha(p)!=rec.get('sha256'):issues.append('changed or absent input: '+str(p))
+    casefile=Path(run['inputs'][0]['path'])
+    if casefile.is_file():
+        case=read(casefile)
+        contract=case.get('output_contract')
+        for k in contract_keys(contract):
+            if isinstance(contract,dict) and k in contract.get('properties',{}) and k not in contract.get('required',[]):continue
+            if final.get(k) is None:issues.append('missing or null result field: '+str(k))
+        validate_type(final,contract,'result',issues)
+    if 'result.json' not in run['artifact_sha256']:issues.append('unsealed result.json')
+    assets=final.get('artifacts',{})
+    if isinstance(assets,dict):
+        for k,f in [('pptx',path.name),('pdf',log.get('pdf')),('previews',log.get('previews'))]:
+            if k in assets and assets[k]!=f and (k!='previews' and assets[k]!=str(base/str(f)) or k=='previews'):
+                issues.append('result artifact differs: '+k)
+    for key in ('slides','slide_plan','pages','evidence','evidence_map','page_evidence'):
+        rows=final.get(key)
+        if not isinstance(rows,list) or not all(isinstance(r,dict) and 'page' in r for r in rows):continue
+        for row in rows:
+            n=row['page']
+            if not isinstance(n,int) or not 1<=n<=len(evidence):
+                issues.append(f'{key} unexpected page: {n}');continue
+            ref=evidence[n-1]
+            for field in ('title','body','notes','table','chart','source','evidence','uncertainty'):
+                if field in row and field in ref and row[field]!=ref[field]:issues.append(f'{key} page {n}: changed {field}')
+    if log.get('pptx_sha256')!=sha(path):issues.append('preview not tied to this deck')
+    if not log.get('pdf') or not (base/log['pdf']).is_file() or sha(base/log['pdf'])!=log.get('pdf_sha256'):
+        issues.append('missing or stale PDF')
+    previews=sorted(str(p.relative_to(base)) for p in (base/'previews').glob('page-*.png'))
+    if sorted(log.get('previews',[]))!=previews:issues.append('missing or stale PNGs')
+    n=len(plan['slides'])
+    if any(k!=n for k in (len(evidence),len(log['pages']),log.get('pdf_pages'),len(previews))):
+        issues.append('logical page count mismatch')
+    with ZipFile(path) as z:
+        if z.testzip():issues.append('corrupt PPTX member')
+    template=Path(plan['template'])
+    if template.is_file():
+        fresh={'warnings':[],'pages':[]}
+        proof._inspect(path,template,plan['slides'],fresh)
+        issues.extend(fresh['warnings'])
+        for row in fresh['pages']:
+            issues.extend('page %s: %s'%(row['page'],w) for w in row['warnings'])
+    rows=[]
+    for i,(s,r) in enumerate(zip(evidence,log['pages']),1):
+        checks=s.get('verification',{}).get('checks',[])
+        matches=sum(bool(c.get('matched')) for c in checks)
+        if s['page']!=i or r['page']!=i or not checks or matches!=len(checks):
+            issues.append('page %d: check evidence and ordering'%i)
+        rows.append(dict(page=i,layout=r.get('layout','').split('/')[-1],matched=matches,anchors=len(checks),warnings=s['warnings'],
+                         fonts_to_review=r.get('pdf',{}).get('theme_fonts_not_seen',[])+r.get('pdf',{}).get('font_substitution_candidates',[])))
+    return dict(case_id=run['case_id'],issues=issues,pages=rows,scope='File and source consistency only. Check semantics, source coverage and visual quality separately.')
+
+if __name__=='__main__':
+    cli=argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('folder',nargs='?',default='/app/output')
+    try:
+        report=audit(cli.parse_args().folder)
+        print(json.dumps(report,ensure_ascii=False,indent=2))
+        sys.exit(2 if report['issues'] else 0)
+    except Exception as e:
+        print('Incomplete run or unreadable artifact:',str(e),file=sys.stderr)
+        sys.exit(1)
